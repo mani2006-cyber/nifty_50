@@ -13,16 +13,23 @@ FULL_FILE = "nifty_full.csv"
 
 
 def _find_data(filename: str) -> Path:
-    """Local: <root>/data/<filename>. Kaggle: search /kaggle/input/*/<filename>."""
+    """1) env var NIFTY_DATA_PATH wins. 2) Kaggle: search /kaggle/input. 3) Local: <root>/data/<filename>."""
+    env = os.environ.get("NIFTY_DATA_PATH")
+    if env:
+        p = Path(env)
+        if not p.exists():
+            raise FileNotFoundError(f"NIFTY_DATA_PATH points to a missing file: {p}")
+        return p
     if ON_KAGGLE:
         hits = sorted(Path("/kaggle/input").rglob(filename))
         if hits:
             return hits[0]
+        found = [str(p) for p in Path("/kaggle/input").rglob("*") if p.is_file()][:20]
         raise FileNotFoundError(
-            f"{filename} not found under /kaggle/input. Attach the dataset to the notebook."
+            f"{filename} not found under /kaggle/input. Files seen: {found}. "
+            f"Attach the dataset, or set NIFTY_DATA_PATH."
         )
     return ROOT / "data" / filename
-
 
 @dataclass
 class Config:
