@@ -53,6 +53,8 @@ def make_variants(all_cols: list) -> dict:
     v["drop_day_time"] = drop("day", "time")      # technical features only
     v["only_time"] = only("time")
     v["only_day_time"] = only("day", "time")
+    for n in ("ret", "candle", "vol", "trend"):
+        v[f"only_{n}"] = only(n)    
     return v
 
 
