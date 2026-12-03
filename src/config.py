@@ -43,14 +43,14 @@ class Config:
     session_end: str = "15:29"
 
     # Labels: direction of close[t+h] vs close[t]
-    horizons: list = field(default_factory=lambda: [5, 1, 15])
+    horizons: list = field(default_factory=lambda: [5, 1, 15, 30, 60])
     primary_horizon: int = 5
     label_dead_zone_bps: float = 0.0   # |ret| below this -> dropped from training (0 = keep all)
 
     # Validation (walk-forward, expanding window, time order only)
     n_folds: int = 5
     final_holdout_frac: float = 0.15   # last 15% of time never touched until the end
-    purge_bars: int = 30               # gap between train end and test start (>= max horizon)
+    purge_bars: int = 90               # gap between train end and test start (>= max horizon)
 
     # Backtest
     cost_bps_per_side: float = 1.0
@@ -100,7 +100,7 @@ def get_config(mode: str = "small") -> Config:
             data_path=_find_data(FULL_FILE),
             out_dir=out_dir,
             n_folds=5,
-            n_estimators=600,
+            n_estimators=1500,
             early_stopping_rounds=50,
             lgb_params=lgb_params,
         )
