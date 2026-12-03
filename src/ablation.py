@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import time
 import warnings
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -54,6 +55,31 @@ def make_variants(all_cols: list) -> dict:
     v["only_day_time"] = only("day", "time")
     return v
 
+
+def _device() -> str:
+    return "cuda" if shutil.which("nvidia-smi") else "cpu"
+
+
+def fit_predict(backend: str, Xv, y, tr, te, cfg: Config, cols: list, device: str):
+    """Train on tr (early-stop on its last 15%, with purge gap), return probabilities for te."""
+    if backend == "lgb":
+        model = _fit_lgb(Xv, y, tr, cfg, cols)
+        return model.predict(Xv[te], num_iteration=model.best_iteration)
+
+    import xgboost as xgb
+    n_val = int(len(tr) * 0.15)
+    fit_idx = tr[: len(tr) - n_val - cfg.purge_bars]
+    val_idx = tr[len(tr) - n_val:]
+    dtr = xgb.DMatrix(Xv[fit_idx], label=y[fit_idx], feature_names=cols)
+    dva = xgb.DMatrix(Xv[val_idx], label=y[val_idx], feature_names=cols)
+    params = dict(objective="binary:logistic", eval_metric="auc", eta=0.03, max_depth=6,
+                  min_child_weight=100, subsample=0.7, colsample_bytree=0.7, reg_lambda=10.0,
+                  tree_method="hist", device=device, seed=cfg.seed)
+    model = xgb.train(params, dtr, num_boost_round=cfg.n_estimators, evals=[(dva, "val")],
+                      early_stopping_rounds=cfg.early_stopping_rounds, verbose_eval=False)
+    best = getattr(model, "best_iteration", None)
+    rng = (0, best + 1) if best is not None else (0, 0)
+    return model.predict(xgb.DMatrix(Xv[te], feature_names=cols), iteration_range=rng)
 
 def run(cfg: Config, horizons: list) -> pd.DataFrame:
     data = load_data(cfg, verbose=False)
@@ -110,12 +136,48 @@ def summarize(df: pd.DataFrame, cfg: Config) -> None:
     (cfg.out_dir / "ablation.txt").write_text(text, encoding="utf-8")
     print(f"\nSaved: {cfg.out_dir / 'ablation.csv'}")
 
+def run(cfg: Config, horizons: list, backend: str = "lgb") -> pd.DataFrame:
+    data = load_data(cfg, verbose=False)
+    feats = build_features(data)
+    labels = build_labels(data, cfg, verbose=False)
+    folds = make_splits(data.index, cfg)["folds"]
+
+    all_cols = list(feats.columns)
+    col_idx = {c: i for i, c in enumerate(all_cols)}
+    X_all = feats.to_numpy(dtype="float32")
+    variants = make_variants(all_cols)
+    device = _device() if backend == "xgb" else "cpu"
+    print(f"[ablation] backend={backend} device={device}")
+
+    rows = []
+    for h in horizons:
+        y = labels[f"y_{h}"].to_numpy()
+        valid = ~np.isnan(y)
+        print(f"\n===== ablation h={h} | {len(folds)} folds | {len(variants)} variants =====")
+        for name, cols in variants.items():
+            Xv = X_all[:, [col_idx[c] for c in cols]]
+            t0 = time.time()
+            aucs = []
+            for sp in folds:
+                tr = sp.train[valid[sp.train]]
+                te = sp.test[valid[sp.test]]
+                p = fit_predict(backend, Xv, y, tr, te, cfg, cols, device)
+                aucs.append(float(roc_auc_score(y[te], p)))
+            rows.append(dict(horizon=h, variant=name, n_feat=len(cols),
+                             auc=float(np.mean(aucs)), secs=time.time() - t0,
+                             **{f"f{i + 1}": a for i, a in enumerate(aucs)}))
+            print(f"h={h} {name:<14} n_feat={len(cols):>2} auc={np.mean(aucs):.4f} "
+                  f"({time.time() - t0:.0f}s)", flush=True)
+    return pd.DataFrame(rows)
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", nargs="?", default="small", choices=["small", "full"])
     ap.add_argument("--h", type=int, nargs="+", default=None, help="horizons, default = primary (5)")
+    ap.add_argument("--backend", choices=["lgb", "xgb"], default="lgb",
+                    help="xgb = XGBoost (uses the GPU if one is present)")
     a = ap.parse_args()
     cfg = get_config(a.mode)
-    res = run(cfg, a.h or [cfg.primary_horizon])
+    res = run(cfg, a.h or [cfg.primary_horizon], a.backend)
     summarize(res, cfg)
