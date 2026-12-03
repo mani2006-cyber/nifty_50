@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import sys
+import argparse
 
 import numpy as np
 import pandas as pd
 
 from .config import Config, get_config
 from .data import load_data
+from .features import build_features
 
 THRESHOLDS = [0.50, 0.52, 0.54, 0.55, 0.56, 0.58, 0.60]
 COSTS = [0.0, 0.5, 1.0, 2.0]
+VOL_OK = None   # bool array aligned to data rows; None = no volatility filter
+TAG = ""        # output file suffix
 
 
 def simulate(pos: np.ndarray, side: np.ndarray, close: np.ndarray,
@@ -64,6 +68,8 @@ def run_block(preds: pd.DataFrame, data: pd.DataFrame, day_code: np.ndarray,
         long_ = p > thr
         short = p < 1 - thr
         m = long_ | short
+        if VOL_OK is not None:
+            m = m & VOL_OK[pos_all]
         side = np.where(long_, 1.0, -1.0)[m]
         return simulate(pos_all[m], side, close, day_code, h, d)
 
@@ -143,8 +149,56 @@ def main(cfg: Config, model: str) -> None:
         print(f"\nSaved: {cfg.out_dir / 'backtest.csv'}")
 
 
+def main(cfg: Config, model: str, vol_q: float = 0.0) -> None:
+    global VOL_OK, TAG
+    lines, rows = [], []
+
+    def out(s: str = "") -> None:
+        print(s)
+        lines.append(s)
+
+    data = load_data(cfg, verbose=False)
+    close = data["close"].to_numpy()
+    day_code, _ = pd.factorize(data.index.normalize())
+
+    VOL_OK, TAG = None, ""
+    if vol_q > 0:
+        vol = build_features(data, verbose=False)["vol_30"].astype("float64")
+        cut = vol.rolling(7500, min_periods=1500).quantile(1 - vol_q)
+        VOL_OK = (vol >= cut).to_numpy()
+        TAG = f"_vol{int(round(vol_q * 100))}"
+        out(f"[backtest] volatility filter ON: top {vol_q:.0%} of vol_30 vs trailing 7,500 bars "
+            f"({VOL_OK.mean():.1%} of bars pass)")
+
+    found = False
+    for h in cfg.horizons:
+        path = cfg.out_dir / f"preds_h{h}.parquet"
+        if not path.exists():
+            out(f"[backtest] missing {path.name} - run src.train first")
+            continue
+        found = True
+        preds = pd.read_parquet(path)
+        wf = preds[preds["split"] != "holdout"]
+        ho = preds[preds["split"] == "holdout"]
+        if len(wf):
+            run_block(wf, data, day_code, close, h, "walk-forward folds", cfg, model, out, rows)
+        if len(ho):
+            run_block(ho, data, day_code, close, h, "HOLDOUT", cfg, model, out, rows)
+
+    if found:
+        out("\nNotes: gross/net are mean bps per trade; breakeven_cost = max cost per side "
+            "that keeps net >= 0; sharpe is annualised from daily PnL (idle days = 0). "
+            "Choose thresholds on walk-forward folds only, then check the holdout once.")
+        pd.DataFrame(rows).to_csv(cfg.out_dir / f"backtest{TAG}.csv", index=False)
+        (cfg.out_dir / f"backtest{TAG}.txt").write_text("\n".join(lines), encoding="utf-8")
+        print(f"\nSaved: {cfg.out_dir / f'backtest{TAG}.csv'}")
+
+
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    mode = args[0] if args else "small"
-    model = "logreg" if "--logreg" in sys.argv else "lgb"
-    main(get_config(mode), model)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", nargs="?", default="small", choices=["small", "full"])
+    ap.add_argument("--logreg", action="store_true", help="use logreg predictions instead of lgb")
+    ap.add_argument("--vol-q", type=float, default=0.0,
+                    help="trade only the top fraction of volatile bars, e.g. 0.2 = top 20%%")
+    a = ap.parse_args()
+    main(get_config(a.mode), "logreg" if a.logreg else "lgb", a.vol_q)
