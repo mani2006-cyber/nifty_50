@@ -87,7 +87,26 @@ def check_cross_lookahead(data: pd.DataFrame, bank: pd.DataFrame) -> bool:
     return True
 
 
-def run(cfg: Config, horizons: list, synthetic: bool, n_boot: int = 300) -> pd.DataFrame:
+ROUNDS = {1: 400, 5: 200, 15: 120}   # fixed tree counts, from earlier early-stopping results
+
+
+def fit_fixed(Xv, y, tr, te, cfg: Config, cols: list, device: str, h: int, seeds: int, offset: int):
+    """Fixed number of trees, no early stopping, `seeds` models averaged -> removes run-to-run noise."""
+    import xgboost as xgb
+    rounds = 100 if cfg.mode == "small" else ROUNDS.get(h, 150)
+    dtr = xgb.DMatrix(Xv[tr], label=y[tr], feature_names=cols)
+    dte = xgb.DMatrix(Xv[te], feature_names=cols)
+    ps, model = [], None
+    for s in range(seeds):
+        params = dict(objective="binary:logistic", eta=0.03, max_depth=6, min_child_weight=100,
+                      subsample=0.7, colsample_bytree=0.7, reg_lambda=10.0, tree_method="hist",
+                      device=device, seed=cfg.seed + offset + s)
+        model = xgb.train(params, dtr, num_boost_round=rounds)
+        ps.append(model.predict(dte))
+    return model, np.mean(ps, axis=0)
+
+
+def run(cfg: Config, horizons: list, synthetic: bool, seeds: int = 3, n_boot: int = 300) -> pd.DataFrame:
     data = load_data(cfg, verbose=False)
     base = build_features(data)
     labels = build_labels(data, cfg, verbose=False)
@@ -106,7 +125,7 @@ def run(cfg: Config, horizons: list, synthetic: bool, n_boot: int = 300) -> pd.D
     XB = np.hstack([XA, cross.to_numpy(dtype="float32")])
     colsB = colsA + list(cross.columns)
     device = _device()
-    print(f"[bank] device={device}")
+    print(f"[bank] device={device} | seeds={seeds} | fixed trees (no early stopping)")
 
     small = cfg.mode == "small"
     min_te, min_tr = (3000, 3000) if small else (20000, 50000)
@@ -116,8 +135,7 @@ def run(cfg: Config, horizons: list, synthetic: bool, n_boot: int = 300) -> pd.D
     for h in horizons:
         y = labels[f"y_{h}"].to_numpy()
         ok = ~np.isnan(y) & has
-        ys, pAs, pBs, ts = [], [], [], []
-        used, aA, aB = [], [], []
+        ys, pAs, pNs, pBs, ts, used = [], [], [], [], [], []
         last_model = None
         print(f"\n===== h={h} =====")
         for sp in folds:
@@ -125,36 +143,40 @@ def run(cfg: Config, horizons: list, synthetic: bool, n_boot: int = 300) -> pd.D
             if len(te) < min_te or len(tr) < min_tr:
                 print(f"  {sp.name}: skipped (train={len(tr):,}, test={len(te):,})")
                 continue
-            _, pA = _fit_xgb(XA, y, tr, te, cfg, colsA, device)
-            mB, pB = _fit_xgb(XB, y, tr, te, cfg, colsB, device)
+            _, pA = fit_fixed(XA, y, tr, te, cfg, colsA, device, h, seeds, 0)
+            _, pN = fit_fixed(XA, y, tr, te, cfg, colsA, device, h, seeds, 100)   # control: A, new seeds
+            mB, pB = fit_fixed(XB, y, tr, te, cfg, colsB, device, h, seeds, 0)
             last_model = mB
-            a, b = fast_auc(y[te], pA), fast_auc(y[te], pB)
-            aA.append(a); aB.append(b); used.append(sp.name)
-            ys.append(y[te]); pAs.append(pA); pBs.append(pB); ts.append(data.index[te])
-            print(f"  {sp.name}: n={len(te):,} | A={a:.4f} B={b:.4f} delta={b - a:+.4f}", flush=True)
+            a, n, b = fast_auc(y[te], pA), fast_auc(y[te], pN), fast_auc(y[te], pB)
+            used.append(sp.name)
+            ys.append(y[te]); pAs.append(pA); pNs.append(pN); pBs.append(pB); ts.append(data.index[te])
+            print(f"  {sp.name}: n={len(te):,} | A={a:.4f} A_reseed={n:.4f} (noise {n - a:+.4f}) "
+                  f"| B={b:.4f} (gain {b - a:+.4f})", flush=True)
         if not used:
             print("  no usable folds")
             continue
 
-        yy, pA, pB = np.concatenate(ys), np.concatenate(pAs), np.concatenate(pBs)
+        yy = np.concatenate(ys)
+        pA, pN, pB = np.concatenate(pAs), np.concatenate(pNs), np.concatenate(pBs)
         groups = _day_groups(pd.DatetimeIndex(np.concatenate([t.values for t in ts])))
         nd = len(groups)
-        deltas = []
+        gains = []
         for _ in range(n_boot):
             idx = np.concatenate([groups[i] for i in rng.integers(0, nd, nd)])
-            deltas.append(fast_auc(yy[idx], pB[idx]) - fast_auc(yy[idx], pA[idx]))
-        lo, hi = np.nanpercentile(deltas, [2.5, 97.5])
-        dA, dB = fast_auc(yy, pA), fast_auc(yy, pB)
-        verdict = "KEEP (CI>0 and >=+0.003)" if (lo > 0 and dB - dA >= 0.003) else "no clear gain"
-        print(f"  folds={used} | pooled AUC A={dA:.4f} B={dB:.4f} delta={dB - dA:+.4f} "
-              f"95% CI [{lo:+.4f},{hi:+.4f}] -> {verdict}")
+            gains.append(fast_auc(yy[idx], pB[idx]) - fast_auc(yy[idx], pA[idx]))
+        lo, hi = np.nanpercentile(gains, [2.5, 97.5])
+        aA, aN, aB = fast_auc(yy, pA), fast_auc(yy, pN), fast_auc(yy, pB)
+        gain, noise = aB - aA, abs(aN - aA)
+        verdict = "KEEP" if (lo > 0 and gain >= 0.003 and gain > 2 * noise) else "no clear gain"
+        print(f"  pooled AUC A={aA:.4f} A_reseed={aN:.4f} B={aB:.4f} | gain={gain:+.4f} "
+              f"CI [{lo:+.4f},{hi:+.4f}] | seed noise={aN - aA:+.4f} -> {verdict}")
 
         imp = pd.Series(last_model.get_score(importance_type="gain")).reindex(colsB).fillna(0.0)
         imp = (imp / imp.sum()).loc[list(cross.columns)].sort_values(ascending=False)
         print("  top cross features (last fold, share of gain):",
               ", ".join(f"{k}={v:.3f}" for k, v in imp.head(5).items()))
-        rows.append(dict(horizon=h, folds=len(used), n_test=len(yy), auc_A=dA, auc_B=dB,
-                         delta=dB - dA, ci_lo=lo, ci_hi=hi, verdict=verdict))
+        rows.append(dict(horizon=h, folds=len(used), n_test=len(yy), auc_A=aA, auc_A_reseed=aN,
+                         auc_B=aB, gain=gain, ci_lo=lo, ci_hi=hi, verdict=verdict))
 
     res = pd.DataFrame(rows)
     res.to_csv(cfg.out_dir / "exp_bank.csv", index=False)
@@ -163,11 +185,11 @@ def run(cfg: Config, horizons: list, synthetic: bool, n_boot: int = 300) -> pd.D
     print(f"\nSaved: {cfg.out_dir / 'exp_bank.csv'}")
     return res
 
-
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", nargs="?", default="small", choices=["small", "full"])
-    ap.add_argument("--h", type=int, nargs="+", default=[1, 5, 15])
+    ap.add_argument("--h", type=int, nargs="+", default=[5, 15])
+    ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--synthetic", action="store_true", help="fake bank series for a local smoke test")
     a = ap.parse_args()
-    run(get_config(a.mode), a.h, a.synthetic)
+    run(get_config(a.mode), a.h, a.synthetic, seeds=a.seeds)
